@@ -104,6 +104,16 @@ def connection_age(dev: dict):
     return int(delta // 86400)
 
 
+def level_text(level) -> str:
+    """未知电量显示「--」，不伪装成 0%（否则会误触发低电报警）。"""
+    return "--" if level is None else "%d%%" % int(level)
+
+
+def level_number(level, default: int = 101) -> int:
+    """用于排序/进度条；未知电量默认排在最后。"""
+    return default if level is None else int(level)
+
+
 def level_color(level: int) -> tuple:
     if level < 20:
         return (196, 59, 50, 255)
@@ -482,7 +492,7 @@ def sort_devices(devices: list[dict], cfg: dict) -> list[dict]:
         if idx is not None:
             return (0, idx, 0, "")
         return (1, 1 if d.get("offline") else 0,
-                int(d.get("level", 0)), d["name"])
+                level_number(d.get("level")), d["name"])
 
     return sorted(devices, key=key)
 
@@ -514,7 +524,7 @@ def render_taskbar(cfg: dict, devices: list[dict], bg: tuple,
     items = []
     for dev in shown:
         name = truncate(dev["name"], int(cfg.get("tb_name_chars", 9))) if show_name else ""
-        pct = "%d%%" % dev["level"]
+        pct = level_text(dev["level"])
         nw = tw(name, f_name) if show_name else 0
         pw = tw(pct, f_lvl)
         text_gap = (nw + 5) if show_name else 3
@@ -554,8 +564,10 @@ def render_taskbar(cfg: dict, devices: list[dict], bg: tuple,
         if show_name:
             d.text((tx, (height - 12) // 2 - 1), name, font=f_name,
                    fill=muted if offline else fg)
+        level_fg = (muted if (offline or dev["level"] is None)
+                    else level_color_on(dev["level"], light_bg))
         d.text((tx + text_gap, (height - 12) // 2 - 1), pct, font=f_lvl,
-               fill=muted if offline else level_color_on(dev["level"], light_bg))
+               fill=level_fg)
         hit_items.append((x - 4, x + item_w - 8))
         x += item_w
         if idx < len(items) - 1:
@@ -610,7 +622,7 @@ def render_card(cfg: dict, devices: list[dict], stamp: str) -> Image.Image:
     d.line([(PAD, HEADER_H - 6), (CARD_W - PAD, HEADER_H - 6)], fill=LINE, width=1)
 
     if not devices:
-        d.text((PAD, HEADER_H + 8), "未检测到上报电量的蓝牙设备",
+        d.text((PAD, HEADER_H + 8), "未检测到蓝牙设备",
                font=f_name, fill=SUBTEXT)
 
     icons: dict[tuple, Image.Image] = {}
@@ -631,8 +643,10 @@ def render_card(cfg: dict, devices: list[dict], stamp: str) -> Image.Image:
 
         faded = (166, 174, 185, 255)
         name_fg = faded if stale else TEXT
-        level_fg = faded if stale else level_color(dev["level"])
-        bar_fg = (206, 212, 220, 255) if stale else level_color(dev["level"])
+        unknown = dev["level"] is None
+        level_fg = faded if (stale or unknown) else level_color(dev["level"])
+        bar_fg = ((206, 212, 220, 255) if (stale or unknown)
+                  else level_color(dev["level"]))
 
         limit = int(cfg["name_max_chars"])
         name = truncate(dev["name"], max(4, limit - 6) if stale else limit)
@@ -642,8 +656,8 @@ def render_card(cfg: dict, devices: list[dict], stamp: str) -> Image.Image:
             note = "·" + (dev.get("_offline_reason") or "缓存")
             d.text((nx + 2, top + 6), note, font=f_small, fill=SUBTEXT)
 
-        level = dev["level"]
-        pct = "%d%%" % level
+        level = level_number(dev["level"], 0)
+        pct = level_text(dev["level"])
         pw = d.textbbox((0, 0), pct, font=f_level)[2]
         d.text((CARD_W - PAD - pw, top + 5), pct, font=f_level, fill=level_fg)
 
@@ -714,7 +728,7 @@ def render_bubble(devices: list[dict], threshold: int) -> Image.Image:
     y = 64
     for dev in devices[:3]:
         name = truncate(str(dev.get("name", "蓝牙设备")), 20)
-        pct = "%d%%" % int(dev.get("level", 0))
+        pct = level_text(dev.get("level"))
         d.text((16, y), name, font=f_row, fill=(228, 233, 240, 255))
         pw = d.textbbox((0, 0), pct, font=f_pct)[2]
         d.text((W - 16 - pw, y), pct, font=f_pct, fill=(242, 168, 44, 255))
@@ -726,7 +740,7 @@ def render_tip(dev: dict, cfg: dict | None = None) -> Image.Image:
     """设备悬停提示：完整设备名 + 在线状态 + 电量 + 操作说明。"""
     name = str(dev.get("name", "蓝牙设备"))
     offline = bool(dev.get("offline"))
-    level = int(dev.get("level", 0))
+    level = dev.get("level")
     reason = str(dev.get("offline_reason") or ("缓存电量" if offline else ""))
     age = dev.get("_age_days")
 
@@ -736,7 +750,7 @@ def render_tip(dev: dict, cfg: dict | None = None) -> Image.Image:
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     max_name = probe.textbbox((0, 0), name, font=f_name)[2]
     if not offline:
-        status = "已连接 · 实时电量"
+        status = "已连接 · 实时电量" if level is not None else "已连接 · 不报电量"
     elif reason == "未连接" or not reason:
         status = "未连接 · 仅缓存电量"
     elif "未连接" in reason or "缓存" in reason:
@@ -748,7 +762,7 @@ def render_tip(dev: dict, cfg: dict | None = None) -> Image.Image:
         "左键拖动排序 · 可调节显示顺序",
     ]
     max_line = max(probe.textbbox((0, 0), t, font=f_line)[2] for t in lines)
-    pct_txt = "%d%%" % level
+    pct_txt = level_text(level)
     W = max(240, min(420, max(max_name, max_line) + 92))
     H = 86
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -759,7 +773,8 @@ def render_tip(dev: dict, cfg: dict | None = None) -> Image.Image:
 
     d.text((14, 11), truncate(name, 26), font=f_name,
            fill=(240, 243, 248, 255))
-    level_fg = ((242, 168, 44, 255) if level < 20
+    level_fg = ((138, 150, 168, 255) if level is None
+                else (242, 168, 44, 255) if level < 20
                 else (224, 186, 72, 255) if level < 50
                 else (110, 206, 148, 255))
     pw = probe.textbbox((0, 0), pct_txt, font=f_pct)[2]
@@ -1648,7 +1663,8 @@ class Widget:
         cooldown = alert_cooldown_seconds(self.cfg)
         now = time.time() if now is None else float(now)
         low = [d for d in self.devices
-               if not d.get("_stale") and int(d.get("level", 100)) <= threshold]
+               if not d.get("_stale")
+               and level_number(d.get("level")) <= threshold]
         if not low:
             return
 
@@ -1980,7 +1996,7 @@ class Widget:
         user32.AppendMenuW(menu, MF_STRING, 0, "更多蓝牙设备（点击置顶）")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         for i, dev in enumerate(rest):
-            label = truncate(dev["name"], 22) + "  %d%%" % dev["level"]
+            label = truncate(dev["name"], 22) + "  " + level_text(dev["level"])
             if dev.get("offline"):
                 label += "  (未连接)"
             user32.AppendMenuW(menu, MF_STRING, 800 + i, label)
@@ -2046,7 +2062,7 @@ class Widget:
             stale_days = int(self.cfg.get("stale_days", 2))
             for i, dev in enumerate(all_devices):
                 f = MF_STRING | (MF_CHECKED if dev["name"] not in hidden else 0)
-                label = truncate(dev["name"], 22) + "  %d%%" % dev["level"]
+                label = truncate(dev["name"], 22) + "  " + level_text(dev["level"])
                 age = connection_age(dev)
                 if age is not None and age >= stale_days:
                     label += "  (缓存 %d 天)" % age
@@ -2355,8 +2371,8 @@ def selftest() -> int:
     print("  %-28s %5s %-9s %-9s %-8s %s" % (
         "name", "level", "kind", "connected", "offline", "reason"))
     for d in devices:
-        print("  %-28s %4d%% %-9s %-9s %-8s %s" % (
-            d["name"][:28], d["level"], str(d.get("kind")),
+        print("  %-28s %5s %-9s %-9s %-8s %s" % (
+            d["name"][:28], level_text(d["level"]), str(d.get("kind")),
             str(d.get("connected")), str(d.get("offline")),
             d.get("offline_reason", "")))
         d["_stale"] = d.get("offline") is True

@@ -39,12 +39,16 @@
   device_icons          手动指定图标，如 {"示例鼠标": "mouse"}；
                         可选 headset/gamepad/speaker/mouse/keyboard/bluetooth
 
-设备图标（按 Windows 真实 PnP 类别判定，不再靠设备名猜）
+设备图标（按 Windows 报告的设备类型判定，不再靠设备名猜）
+  陌生设备接上后也能直接显示：类型依次取 HID 顶层 Usage（手柄 / 键盘 /
+  鼠标）、蓝牙 ClassOfDevice（与「设置 → 蓝牙设备」里的分类同源）、
+  PnP 的 Mouse / Keyboard / AudioEndpoint / MEDIA 类别，设备名只作兜底。
   BLE 主节点只标 "Bluetooth" 类，程序按 ContainerId 找到同一台设备的
-  HID / AudioEndpoint 子节点，用 Mouse、Keyboard、MEDIA 类别或蓝牙
-  ClassOfDevice 判断类型，再画对应简笔画。
-  例：示例鼠标 → Mouse 节点 → 鼠标形状；示例耳机 → 耳机形状。
+  HID / AudioEndpoint 子节点一起判断。
+  例：示例鼠标 → Mouse 节点 → 鼠标形状；DualSense → HID Game Pad →
+  手柄形状（即使蓝牙 CoD 把它误报成鼠标也不会认错）。
   多通道设备（BT1 / BT2）会共用同一识别结果。
+  设备在线但不报电量时也会显示，电量位置画「--」，不会当成 0% 误报警。
   线稿统一 22 单位设计坐标系 + 8 倍超采样 + 圆头端点 + LANCZOS 缩小；
   修正了旧版按目标尺寸缩放画布、导致 20px 时图标被裁掉一角的问题。
   六种造型：蓝牙 / 鼠标 / 耳机 / 手柄 / 音箱 / 键盘。
@@ -91,8 +95,9 @@
   取一帧输入报告读电量：DualSense 蓝牙报告 0x31 第 54 字节高 4 位（0~10 档，
   每档 10%），再按 ContainerId 并回同一台设备。
   · 共享只读，不独占手柄，不影响 Steam / 游戏正常读取输入。
-  · 若 Steam 开了 PlayStation 支持、或 DS4Windows / DSX 独占手柄，HID 读不到，
-    手柄会暂时不显示——关掉那些程序重连即可。这是 Windows HID 独占机制限制。
+  · 若 Steam 开了 PlayStation 支持、或 DS4Windows / DSX 独占手柄，HID 读不到
+    电量，但手柄仍会按手柄类型显示，电量位置是「--」——关掉那些程序重连
+    即可恢复数字电量。这是 Windows HID 独占机制限制。
   · HID 结果缓存 1 秒，高频探测不会反复开关设备。
 
 低电量气泡报警（右键「低电量提醒（≤10%）」可开关）
@@ -124,8 +129,10 @@
   ② 轻量探测（默认 2 秒，兜住「没有 PnP 广播」的情况）
      quick_check_seconds = 2  每 2 秒只做一次 SetupDi 遍历读
      DEVPKEY_Device_IsConnected + 电量（含手柄 HID 电量缓存约 20ms，几乎不占 CPU），
-     生成 (设备名, 电量, 在线) 签名；签名一变立刻完整刷新，签名不变
-     什么都不做（不重绘、不闪）。BLE 设备连接有时只是属性翻转、系统
+     生成 (设备名, 电量, 在线, 设备类型码) 签名；不报电量的设备也计入
+     （电量记 -1），所以陌生设备接上/类型变化同样会触发刷新。签名一变
+     立刻完整刷新，签名不变什么都不做（不重绘、不闪）。
+     BLE 设备连接有时只是属性翻转、系统
      不发插拔广播，就靠这一层发现。可配 1~60 秒，改完需重启程序。
   ③ 全量兜底（默认 10 秒）
      refresh_seconds = 10  每 10 秒无条件重载配置 + 完整刷新，保证

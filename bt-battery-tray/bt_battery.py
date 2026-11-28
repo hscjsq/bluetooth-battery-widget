@@ -388,6 +388,99 @@ def read_hid_gamepad_batteries() -> dict[str, int]:
         return {}
 
 
+class HIDP_CAPS(C.Structure):
+    """HIDP_CAPS：只需 Usage/UsagePage，其余字段必须保留以匹配结构体大小。"""
+    _fields_ = [
+        ("Usage", W.USHORT), ("UsagePage", W.USHORT),
+        ("InputReportByteLength", W.USHORT),
+        ("OutputReportByteLength", W.USHORT),
+        ("FeatureReportByteLength", W.USHORT),
+        ("Reserved", W.USHORT * 17),
+        ("NumberLinkCollectionNodes", W.USHORT),
+        ("NumberInputButtonCaps", W.USHORT),
+        ("NumberInputValueCaps", W.USHORT),
+        ("NumberInputDataIndices", W.USHORT),
+        ("NumberOutputButtonCaps", W.USHORT),
+        ("NumberOutputValueCaps", W.USHORT),
+        ("NumberOutputDataIndices", W.USHORT),
+        ("NumberFeatureButtonCaps", W.USHORT),
+        ("NumberFeatureValueCaps", W.USHORT),
+        ("NumberFeatureDataIndices", W.USHORT),
+    ]
+
+
+def _read_hid_usage_map() -> dict[str, tuple[int, int]]:
+    """{ContainerId: (UsagePage, Usage)}。
+
+    Windows「设置 -> 蓝牙设备」里的手柄/键盘/鼠标图标，对这些 HID 设备来自
+   顶层 Usage，而不是蓝牙 CoD（例如 DualSense 的 CoD 常被报成外围设备/鼠标）。
+   读取失败时返回空表，类型推断会退回 CoD / PnP 类 / 设备名。
+    """
+    if os.environ.get("BT_BATTERY_SKIP_HID") == "1":
+        return {}
+    try:
+        hi, k32 = _hid_api()
+        hi.HidD_GetPreparsedData.argtypes = [W.HANDLE, C.POINTER(C.c_void_p)]
+        hi.HidD_GetPreparsedData.restype = W.BOOL
+        hi.HidP_GetCaps.argtypes = [C.c_void_p, C.POINTER(HIDP_CAPS)]
+        hi.HidP_GetCaps.restype = C.c_long          # NTSTATUS：>=0 成功
+        hi.HidD_FreePreparsedData.argtypes = [C.c_void_p]
+        sa = _setupapi()
+        h = sa.SetupDiGetClassDevsW(
+            C.byref(HID_INTERFACE_GUID), None, None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        if not h or h == INVALID_HANDLE_VALUE:
+            return {}
+        out: dict[str, tuple[int, int]] = {}
+        try:
+            index = 0
+            while True:
+                iface = SP_DEVICE_INTERFACE_DATA()
+                iface.cbSize = C.sizeof(SP_DEVICE_INTERFACE_DATA)
+                if not sa.SetupDiEnumDeviceInterfaces(
+                        h, None, C.byref(HID_INTERFACE_GUID), index, C.byref(iface)):
+                    break
+                index += 1
+                need = W.DWORD(0)
+                sa.SetupDiGetDeviceInterfaceDetailW(
+                    h, C.byref(iface), None, 0, C.byref(need), None)
+                if not need.value:
+                    continue
+                buf = C.create_string_buffer(need.value)
+                C.cast(buf, C.POINTER(W.DWORD))[0] = 8 if C.sizeof(C.c_void_p) == 8 else 6
+                dev = SP_DEVINFO_DATA()
+                dev.cbSize = C.sizeof(SP_DEVINFO_DATA)
+                if not sa.SetupDiGetDeviceInterfaceDetailW(
+                        h, C.byref(iface), buf, need.value, C.byref(need), C.byref(dev)):
+                    continue
+                path = bytes(buf.raw)[4:].decode("utf-16-le", "replace").split("\x00")[0]
+                cid_raw, cid_size = _dev_prop(sa, h, dev, CONTAINER_ID_KEY, GUID())
+                cid = _guid_str(cid_raw) if cid_raw and cid_size == 16 else None
+                if not cid or cid in out:
+                    continue
+                dh = k32.CreateFileW(
+                    path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None)
+                if dh == INVALID_HANDLE_VALUE:
+                    continue
+                try:
+                    prep = C.c_void_p()
+                    if hi.HidD_GetPreparsedData(dh, C.byref(prep)) and prep.value:
+                        try:
+                            caps = HIDP_CAPS()
+                            if hi.HidP_GetCaps(prep, C.byref(caps)) >= 0:
+                                out[cid] = (int(caps.UsagePage), int(caps.Usage))
+                        finally:
+                            hi.HidD_FreePreparsedData(prep)
+                finally:
+                    k32.CloseHandle(dh)
+        finally:
+            sa.SetupDiDestroyDeviceInfoList(h)
+        return out
+    except Exception:
+        return {}
+
+
 def _hid_path_container(path: str) -> str | None:
     """由 HID 接口路径反查设备实例的 ContainerId（用于并回同一台设备）。"""
     try:
@@ -475,9 +568,13 @@ class BT_FIND_PARAMS(C.Structure):
                 ("cTimeoutMultiplier", C.c_ubyte), ("hRadio", C.c_void_p)]
 
 
-def read_classic_connections() -> dict[str, bool]:
-    """{小写设备名: 当前是否连接}；只枚举已配对设备，不发起蓝牙扫描。"""
-    out: dict[str, bool] = {}
+def read_classic_devices() -> dict[str, dict]:
+    """{小写设备名: {'connected': bool, 'cod': int}}；只枚举已配对设备。
+
+    ulClassofDevice 就是 Windows 蓝牙设置里显示设备类型（鼠标/耳机/手柄…）
+   的来源，陌生设备没有名字关键词时也靠它认类型。
+    """
+    out: dict[str, dict] = {}
     try:
         dll = os.path.join(os.environ.get("WINDIR", r"C:\Windows"),
                            "System32", "BluetoothAPIs.dll")
@@ -508,8 +605,10 @@ def read_classic_connections() -> dict[str, bool]:
             while True:
                 if info.szName:
                     key = info.szName.lower()
+                    rec = out.setdefault(key, {"connected": False, "cod": 0})
                     # 同名多个记录时，只要有一条是已连接就算连接
-                    out[key] = out.get(key, False) or bool(info.fConnected)
+                    rec["connected"] = rec["connected"] or bool(info.fConnected)
+                    rec["cod"] = rec["cod"] or int(info.ulClassofDevice or 0)
                 info.dwSize = C.sizeof(info)
                 if not bth.BluetoothFindNextDevice(handle, C.byref(info)):
                     break
@@ -518,6 +617,11 @@ def read_classic_connections() -> dict[str, bool]:
     except Exception:
         pass
     return out
+
+
+def read_classic_connections() -> dict[str, bool]:
+    """兼容旧调用：{小写设备名: 当前是否连接}。"""
+    return {k: v["connected"] for k, v in read_classic_devices().items()}
 
 
 AUDIO_NAME_KEYS = (r"{b3f8fa53-0004-438e-9003-51a46e139bfc},6",
@@ -668,29 +772,70 @@ def _kind_from_name(name: str):
     return None
 
 
-def infer_device_kind(name: str, classes: set, cod, cfg: dict) -> str:
-    """用户指定 → 设备名 → PnP 真实类别 → 蓝牙 CoD → 通用蓝牙符文。"""
+def _kind_from_cod(cod: int) -> str | None:
+    """把蓝牙 ClassOfDevice 翻成设备类型（与设置里的分类一致）。"""
+    if not cod:
+        return None
+    major, minor = (cod >> 8) & 0x1F, (cod >> 2) & 0x3F
+    if major == 0x05:                        # Peripheral：HID 键鼠
+        sub = (minor >> 4) & 0x03           # 1=键盘 2=鼠标 3=键鼠一体
+        return {1: "keyboard", 2: "mouse", 3: "mouse"}.get(sub)
+    if major == 0x04:                        # Audio/Video
+        if minor & 0x08:                     # Speaker
+            return "speaker"
+        if minor & 0x18:                     # Headphones / Headset
+            return "headset"
+        return "headset"
+    if major == 0x08:                        # Toy：游戏手柄
+        return "gamepad"
+    if major == 0x07:                        # Wearable
+        return "headset" if (minor & 0x04) else None
+    return None
+
+
+def _kind_from_hid_usage(usage_page: int, usage: int) -> str | None:
+    """HID 顶层 Usage 比 CoD 更精确：手柄常被 CoD 误报成鼠标。"""
+    if usage_page == 0x01:                   # Generic Desktop
+        if usage in (0x04, 0x05):            # Joystick / Game Pad
+            return "gamepad"
+        if usage == 0x02:                    # Mouse
+            return "mouse"
+        if usage == 0x06:                    # Keyboard
+            return "keyboard"
+    return None
+
+
+def infer_device_kind(name: str, classes: set, cod, cfg: dict,
+                      hid_usages=None, classic_cod=None) -> str:
+    """识别陌生设备的类型：用户覆盖 → HID Usage → 蓝牙 CoD → PnP 类 → 设备名。
+
+    过去把设备名放在第一优先级，陌生设备（名字里没有 controller/耳机 等
+   关键词）会被误判；现在以系统自己报告的类型为准，名字只作兜底。
+    """
     overrides = cfg.get("device_icons")
     if isinstance(overrides, dict) and overrides.get(name) in VALID_KINDS:
         return overrides[name]
-    k = _kind_from_name(name)
-    if k:
-        return k
+
+    # 同一容器可能有多个 HID 接口（手柄 + 4421 键盘配置），命中任一即可
+    for page, usage in (hid_usages or ()):
+        k = _kind_from_hid_usage(page, usage)
+        if k:
+            return k
+
+    for value in (classic_cod, cod):
+        k = _kind_from_cod(int(value or 0))
+        if k:
+            return k
+
     if "Mouse" in classes:
         return "mouse"
     if "Keyboard" in classes:
         return "keyboard"
     if "AudioEndpoint" in classes or "MEDIA" in classes:
         return "headset"
-    if "HIDClass" in classes:
-        return "mouse"
-    if cod:
-        major, minor = (cod >> 8) & 0x1F, (cod >> 2) & 0x3F
-        if major == 0x05:                    # Peripheral (HID)
-            sub = (minor >> 4) & 0x03       # 1=键盘 2=鼠标 3=键鼠一体
-            return {1: "keyboard", 2: "mouse", 3: "mouse"}.get(sub, "bluetooth")
-        if major == 0x04:                    # Audio/Video
-            return "speaker" if minor == 0x05 else "headset"
+    k = _kind_from_name(name)
+    if k:
+        return k
     return "bluetooth"
 
 
@@ -701,11 +846,12 @@ def _channel_base(name: str) -> str:
 
 
 def connection_signature() -> tuple:
-    """轻量连接快照，用于高频探测设备上下线（实测约 6ms，可每秒跑）。
+    """轻量连接快照，用于高频探测设备上下线（可每秒跑）。
 
     只做一次 SetupDi 遍历读 PnP 属性，不枚举 BluetoothAPIs / COM 音频端点。
-    返回按设备名排序的 ((name, level, connected), ...) 元组；任何一台设备
-    上线、下线、电量变化或出现新设备，签名都会变。
+    返回按设备名排序的 ((name, level, connected, cod), ...)；level=-1 表示
+    设备在线但不报电量。任何一台设备上线、下线、电量/类型变化或新设备出现，
+    签名都会变——包括没有电量属性的陌生设备。
     """
     sa = _setupapi()
     handle = sa.SetupDiGetClassDevsW(
@@ -757,10 +903,19 @@ def connection_signature() -> tuple:
             # 同 read_batteries：HID 电量只赋给有 FriendlyName 的主节点
             if level is None and friendly and cid and cid in hid_levels:
                 level = hid_levels[cid]
-            if level is None:
+            if not friendly:
+                # 同容器的 HID / 音频子节点没有 FriendlyName，不能算独立设备
                 continue
-            d = devices.setdefault(name, {"level": level, "cids": set()})
-            d["level"] = min(d["level"], level)
+            cod_raw, _ = _dev_prop(
+                sa, handle, dev, CLASS_OF_DEVICE_KEY, C.c_uint32())
+            cod = int(cod_raw.value) if cod_raw else 0
+            d = devices.setdefault(
+                name, {"level": level, "cids": set(), "cod": 0})
+            if level is not None:
+                d["level"] = (min(d["level"], level)
+                              if d["level"] is not None else level)
+            if cod:
+                d["cod"] = cod
             if cid:
                 d["cids"].add(cid)
     finally:
@@ -769,18 +924,25 @@ def connection_signature() -> tuple:
     rows = []
     for name, d in devices.items():
         vals = [container_conn[c] for c in d["cids"] if c in container_conn]
-        rows.append((name, d["level"], True if any(vals) else False))
+        rows.append((name, d["level"] if d["level"] is not None else -1,
+                     True if any(vals) else False, d["cod"]))
     return tuple(sorted(rows))
 
 
 def read_batteries(cfg: dict) -> list[dict]:
-    """返回 [{'name','level','last_connected','connected','offline','kind',...}]。"""
+    """返回蓝牙设备列表；level=None 表示设备在线但不上报电量。
+
+    陌生设备（名字里没有「耳机/手柄」等关键词）也按系统报告的设备类型返回，
+    这样接上后任务栏能立即显示对应图标，电量位置显示「--」。
+    """
     sa = _setupapi()
     handle = sa.SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
     if not handle or handle == INVALID_HANDLE_VALUE:
         raise OSError(C.get_last_error(), "SetupDiGetClassDevsW 失败")
 
     hid_levels = read_hid_gamepad_batteries()
+    hid_usage = _read_hid_usage_map()
+    classic = read_classic_devices()
     found: dict[str, dict] = {}
     meta: dict[str, dict] = {}
     container_classes: dict[str, set] = {}
@@ -855,24 +1017,30 @@ def read_batteries(cfg: dict) -> list[dict]:
             # BTHENUM\{00001124...} HIDClass 子节点，不能让它们变成独立设备。
             if level is None and friendly and cid and cid in hid_levels:
                 level = hid_levels[cid]
-            if level is None:
+            if not friendly:
+                # 无名称的 BTHENUM\{00001124...} HIDClass 子节点不能变成独立设备
                 continue
             cod_raw, _ = _dev_prop(sa, handle, dev, CLASS_OF_DEVICE_KEY,
                                    C.c_uint32())
 
-            m = meta.setdefault(name, {"cids": set(), "cod": None})
+            m = meta.setdefault(name, {"cids": set(), "cod": None,
+                                       "usages": set()})
             if cid:
                 m["cids"].add(cid)
+                if cid in hid_usage:
+                    m["usages"].add(hid_usage[cid])
             if cod_raw and cod_raw.value:
                 m["cod"] = int(cod_raw.value)
-            # 同名多个部件（左右耳等）取较低电量；LastConnectedTime 常只写在
-            # 另一个节点上，所以跨节点取最新的一次，避免经典蓝牙被漏判成"无缓存信息"。
+            # 同名多个部件（左右耳等）取较低电量；没有电量属性的设备保留
+            # level=None，让「已连接但不上报电量」的设备也能按类型显示。
             if name not in found:
                 found[name] = {"name": name, "level": level,
                                "last_connected": last_connected}
             else:
                 cur = found[name]
-                cur["level"] = min(cur["level"], level)
+                if level is not None:
+                    cur["level"] = (min(cur["level"], level)
+                                    if cur["level"] is not None else level)
                 if last_connected and (cur["last_connected"] is None
                                        or last_connected > cur["last_connected"]):
                     cur["last_connected"] = last_connected
@@ -883,7 +1051,13 @@ def read_batteries(cfg: dict) -> list[dict]:
         classes = set()
         for c in meta[name]["cids"]:
             classes |= container_classes.get(c, set())
-        d["kind"] = infer_device_kind(name, classes, meta[name]["cod"], cfg)
+        key = name.lower()
+        classic_cod = next(
+            (rec["cod"] for k, rec in classic.items()
+             if rec["cod"] and (k == key or k in key or key in k)), 0)
+        d["kind"] = infer_device_kind(
+            name, classes, meta[name]["cod"], cfg,
+            meta[name]["usages"], classic_cod)
         d["pnp_classes"] = sorted(classes)
         vals = [container_conn[c] for c in meta[name]["cids"]
                 if c in container_conn]
@@ -898,7 +1072,12 @@ def read_batteries(cfg: dict) -> list[dict]:
         if d["kind"] == "bluetooth":
             d["kind"] = by_base.get(_channel_base(d["name"]), "bluetooth")
 
-    devices = sorted(found.values(), key=lambda d: (d["level"], d["name"]))
+    # 有电量的按电量从低到高，未知电量排在最后
+    devices = sorted(
+        found.values(),
+        key=lambda d: (d["level"] is None,
+                       d["level"] if d["level"] is not None else 101,
+                       d["name"]))
     enrich_connections(devices, cfg)
     return devices
 
@@ -906,6 +1085,11 @@ def read_batteries(cfg: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 # 图标绘制
 # ---------------------------------------------------------------------------
+
+def level_text(level: int | None) -> str:
+    """设备在线但不报电量时显示「--」，不伪装成 0%。"""
+    return "--" if level is None else "%d%%" % level
+
 
 def color_for(level: int | None) -> tuple[int, int, int, int]:
     if level is None:
@@ -1056,7 +1240,10 @@ class TrayApp:
                     self.display = d
                     break
         if self.display is None and self.visible:
-            self.display = min(self.visible, key=lambda d: d["level"])
+            self.display = min(
+                self.visible,
+                key=lambda d: (d["level"] is None,
+                               d["level"] if d["level"] is not None else 101))
 
     def tooltip(self) -> str:
         level = self.display["level"] if self.display else None
@@ -1064,7 +1251,8 @@ class TrayApp:
             ("最低 %d%%" % level) if level is not None else "未检测到设备",
             self.updated_at,
         )
-        detail = " ".join("%s %d%%" % (d["name"], d["level"]) for d in self.visible)
+        detail = " ".join("%s %s" % (d["name"], level_text(d["level"]))
+                          for d in self.visible)
         text = head + ("\n" + detail if detail else "")
         return text[:120]
 
@@ -1084,13 +1272,14 @@ class TrayApp:
             self.recalc()
             level = self.display["level"] if self.display else None
             low = [d for d in self.visible
-                   if d["level"] <= self.cfg["low_battery_threshold"]]
+                   if d["level"] is not None
+                   and d["level"] <= self.cfg["low_battery_threshold"]]
             if self.cfg["low_battery_alert"] and not user_initiated:
                 current = {d["name"] for d in low}
                 fresh = current - self.alerted
                 if fresh:
                     names = ", ".join(
-                        "%s %d%%" % (d["name"], d["level"])
+                        "%s %s" % (d["name"], level_text(d["level"]))
                         for d in low if d["name"] in fresh)
                     try:
                         self.icon.notify("电量偏低：" + names, "蓝牙设备电量提醒")
@@ -1111,7 +1300,8 @@ class TrayApp:
         items = [M("蓝牙设备电量 · %s 更新" % self.updated_at, noop, enabled=False), SEP]
         if self.visible:
             for d in self.visible:
-                items.append(M("%s   %d%%" % (self._short(d["name"]), d["level"]),
+                items.append(M("%s   %s" % (self._short(d["name"]),
+                                            level_text(d["level"])),
                               noop, enabled=False))
         else:
             items.append(M("（未检测到上报电量的蓝牙设备）", noop, enabled=False))
@@ -1123,7 +1313,8 @@ class TrayApp:
                            checked=lambda i, cur=self.cfg: not cur.get("primary_device"))]
         for d in self.devices:
             name = d["name"]
-            primary_items.append(M("%s (%d%%)" % (self._short(name), d["level"]),
+            primary_items.append(M("%s (%s)" % (self._short(name),
+                                                level_text(d["level"])),
                                    self._make_primary_action(name),
                                    checked=lambda i, n=name, cur=self.cfg:
                                    cur.get("primary_device") == n))
@@ -1225,9 +1416,10 @@ def selftest() -> int:
     except Exception as exc:
         print("读取失败:", repr(exc))
         return 1
-    print("读到 %d 个上报电量的蓝牙设备：" % len(devices))
+        print("读到 %d 个蓝牙设备：" % len(devices))
     for d in devices:
-        print("  %-38s %3d%%" % (d["name"], d["level"]))
+        print("  %-38s %s  [%s]" % (
+            d["name"], level_text(d["level"]), d.get("kind", "?")))
     try:
         img = make_icon(devices[0]["level"] if devices else None)
         print("图标:", img.size, img.mode, "左上角像素:", img.getpixel((0, 0)))
