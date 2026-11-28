@@ -85,6 +85,16 @@
           的设备当成在线显示，所以刚断开的手柄会一直挂在任务栏）。
   右键主菜单「显示未连接设备」可临时查看全部（灰色显示）；「显示的设备」子菜单可逐台屏蔽。
 
+手柄电量（DualSense / DualSense Edge / DualShock 4）
+  这类手柄不向 Windows 上报标准电量属性（DEVPKEY_Device_BatteryPercentage），
+  以前连着也完全不显示。现在程序会短时以共享只读方式打开手柄的 HID 接口，
+  取一帧输入报告读电量：DualSense 蓝牙报告 0x31 第 54 字节高 4 位（0~10 档，
+  每档 10%），再按 ContainerId 并回同一台设备。
+  · 共享只读，不独占手柄，不影响 Steam / 游戏正常读取输入。
+  · 若 Steam 开了 PlayStation 支持、或 DS4Windows / DSX 独占手柄，HID 读不到，
+    手柄会暂时不显示——关掉那些程序重连即可。这是 Windows HID 独占机制限制。
+  · HID 结果缓存 1 秒，高频探测不会反复开关设备。
+
 低电量气泡报警（右键「低电量提醒（≤10%）」可开关）
   alert_threshold = 10       电量 ≤ 10% 时触发，数值可改
   alert_duration_seconds = 8 气泡停留秒数；点击气泡任意处可提前关掉
@@ -113,7 +123,7 @@
      收到事件后合并成 150ms 一次刷新，避免一台设备连发多个通知造成重复重绘。
   ② 轻量探测（默认 2 秒，兜住「没有 PnP 广播」的情况）
      quick_check_seconds = 2  每 2 秒只做一次 SetupDi 遍历读
-     DEVPKEY_Device_IsConnected + 电量（实测约 6ms，几乎不占 CPU），
+     DEVPKEY_Device_IsConnected + 电量（含手柄 HID 电量缓存约 20ms，几乎不占 CPU），
      生成 (设备名, 电量, 在线) 签名；签名一变立刻完整刷新，签名不变
      什么都不做（不重绘、不闪）。BLE 设备连接有时只是属性翻转、系统
      不发插拔广播，就靠这一层发现。可配 1~60 秒，改完需重启程序。

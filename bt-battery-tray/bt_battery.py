@@ -187,7 +187,8 @@ def _setupapi():
     if _sa is not None:
         return _sa
     sa = C.WinDLL("SetupAPI.dll", use_last_error=True)
-    sa.SetupDiGetClassDevsW.argtypes = [W.LPCWSTR, W.LPCWSTR, W.HWND, W.DWORD]
+    # 第一参数既可能是类 GUID 指针（HID 接口枚举）也可能是 None（全类枚举）
+    sa.SetupDiGetClassDevsW.argtypes = [C.c_void_p, W.LPCWSTR, W.HWND, W.DWORD]
     sa.SetupDiGetClassDevsW.restype = W.HANDLE
     sa.SetupDiEnumDeviceInfo.argtypes = [W.HANDLE, W.DWORD, C.POINTER(SP_DEVINFO_DATA)]
     sa.SetupDiEnumDeviceInfo.restype = W.BOOL
@@ -206,6 +207,228 @@ def _setupapi():
     sa.SetupDiDestroyDeviceInfoList.restype = W.BOOL
     _sa = sa
     return sa
+
+
+# ---------------------------------------------------------------------------
+# HID 电量后备通道：DualSense 等手柄不走 DEVPKEY_Device_BatteryPercentage，
+# 电量藏在 HID 输入报告里。用共享只读方式短时打开 HID 设备，取一帧报告后
+# 立即关闭——不会独占手柄，也不影响 Steam / 游戏读取输入。
+# ---------------------------------------------------------------------------
+
+class SP_DEVICE_INTERFACE_DATA(C.Structure):
+    _fields_ = [("cbSize", W.DWORD), ("InterfaceClassGuid", GUID),
+                ("Flags", W.DWORD), ("Reserved", C.c_void_p)]
+
+
+class HIDD_ATTRIBUTES(C.Structure):
+    _fields_ = [("Size", W.ULONG), ("VendorID", W.WORD),
+                ("ProductID", W.WORD), ("VersionNumber", W.WORD)]
+
+
+class OVERLAPPED(C.Structure):
+    _fields_ = [("Internal", C.c_void_p), ("InternalHigh", C.c_void_p),
+                ("Offset", W.DWORD), ("OffsetHigh", W.DWORD),
+                ("hEvent", W.HANDLE)]
+
+
+# GUID_DEVINTERFACE_HID
+HID_INTERFACE_GUID = GUID(0x4D1E55B2, 0xF16F, 0x11CF,
+                          (C.c_ubyte * 8)(0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30))
+DIGCF_DEVICEINTERFACE = 0x10
+ERROR_IO_PENDING = 997
+GENERIC_READ = 0x80000000
+FILE_SHARE_READ = 0x01
+FILE_SHARE_WRITE = 0x02
+OPEN_EXISTING = 3
+FILE_FLAG_OVERLAPPED = 0x40000000
+
+# 已知手柄的 HID 电量解析规则：vid/pid -> (报告字节偏移, 掩码, 换算函数)
+# DualSense / DualSense Edge：蓝牙报告 0x31，第 54 字节高 4 位是 0-10 档，
+# 按每档 10% 换算（0x80=80%）。实测 b54=0x08 对应 80%。
+# DualShock 4 (09CC)：蓝牙报告 0x31，第 33 字节低 4 位是 0-10 档。
+_GAMEPAD_HID = {
+    (0x054C, 0x0CE6): (54, 0x0F, 10),   # DualSense
+    (0x054C, 0x0CE7): (54, 0x0F, 10),   # DualSense Edge
+    (0x054C, 0x09CC): (33, 0x0F, 10),   # DualShock 4
+}
+
+_hid = None
+_k32 = None
+_hid_cache: dict = {"at": 0.0, "levels": {}}
+
+
+def _hid_api():
+    global _hid, _k32
+    if _hid is not None:
+        return _hid, _k32
+    sa = _setupapi()
+    sa.SetupDiEnumDeviceInterfaces.argtypes = [
+        W.HANDLE, C.c_void_p, C.POINTER(GUID), W.DWORD,
+        C.POINTER(SP_DEVICE_INTERFACE_DATA)]
+    sa.SetupDiEnumDeviceInterfaces.restype = W.BOOL
+    sa.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+        W.HANDLE, C.POINTER(SP_DEVICE_INTERFACE_DATA), C.c_void_p,
+        W.DWORD, C.POINTER(W.DWORD), C.POINTER(SP_DEVINFO_DATA)]
+    sa.SetupDiGetDeviceInterfaceDetailW.restype = W.BOOL
+
+    k32 = C.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p,
+                                W.DWORD, W.DWORD, W.HANDLE]
+    k32.CreateFileW.restype = W.HANDLE
+    k32.ReadFile.argtypes = [W.HANDLE, C.c_void_p, W.DWORD,
+                             C.POINTER(W.DWORD), C.POINTER(OVERLAPPED)]
+    k32.ReadFile.restype = W.BOOL
+    k32.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+    k32.WaitForSingleObject.restype = W.DWORD
+    k32.GetOverlappedResult.argtypes = [W.HANDLE, C.POINTER(OVERLAPPED),
+                                        C.POINTER(W.DWORD), W.BOOL]
+    k32.GetOverlappedResult.restype = W.BOOL
+    k32.CancelIoEx.argtypes = [W.HANDLE, C.POINTER(OVERLAPPED)]
+    k32.CloseHandle.argtypes = [W.HANDLE]
+
+    hi = C.WinDLL("hid.dll", use_last_error=True)
+    hi.HidD_GetAttributes.argtypes = [W.HANDLE, C.POINTER(HIDD_ATTRIBUTES)]
+    hi.HidD_GetAttributes.restype = W.BOOL
+    _hid, _k32 = hi, k32
+    return _hid, _k32
+
+
+def read_hid_gamepad_batteries() -> dict[str, int]:
+    """返回 {ContainerId(大写): 电量百分比}；只读已知手柄的 HID 输入报告。
+
+    失败一律静默跳过：手柄被 DS4Windows/Steam 独占、未连接、驱动异常时
+    不能影响主流程。每次最多打开一个手柄、每个只读一帧，开销约 10ms。
+    """
+    if os.environ.get("BT_BATTERY_SKIP_HID") == "1":
+        return {}
+    now = time.monotonic()
+    if now - _hid_cache["at"] < 1.0:
+        return _hid_cache["levels"]
+    try:
+        hi, k32 = _hid_api()
+        sa = _setupapi()
+        h = sa.SetupDiGetClassDevsW(
+            C.byref(HID_INTERFACE_GUID), None, None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        if not h or h == INVALID_HANDLE_VALUE:
+            return {}
+        out: dict[str, int] = {}
+        try:
+            index = 0
+            while True:
+                iface = SP_DEVICE_INTERFACE_DATA()
+                iface.cbSize = C.sizeof(SP_DEVICE_INTERFACE_DATA)
+                if not sa.SetupDiEnumDeviceInterfaces(
+                        h, None, C.byref(HID_INTERFACE_GUID), index, C.byref(iface)):
+                    break
+                index += 1
+                need = W.DWORD(0)
+                sa.SetupDiGetDeviceInterfaceDetailW(
+                    h, C.byref(iface), None, 0, C.byref(need), None)
+                if not need.value:
+                    continue
+                buf = C.create_string_buffer(need.value)
+                # SP_DEVICE_INTERFACE_DETAIL_DATA_W: cbSize(4) + WCHAR path
+                C.cast(buf, C.POINTER(W.DWORD))[0] = 8 if C.sizeof(C.c_void_p) == 8 else 6
+                if not sa.SetupDiGetDeviceInterfaceDetailW(
+                        h, C.byref(iface), buf, need.value, C.byref(need), None):
+                    continue
+                path = bytes(buf.raw)[4:].decode("utf-16-le", "replace").split("\x00")[0]
+
+                dh = k32.CreateFileW(
+                    path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None)
+                if dh == INVALID_HANDLE_VALUE:
+                    continue
+                try:
+                    attr = HIDD_ATTRIBUTES()
+                    attr.Size = C.sizeof(HIDD_ATTRIBUTES)
+                    if not hi.HidD_GetAttributes(dh, C.byref(attr)):
+                        continue
+                    rule = _GAMEPAD_HID.get((attr.VendorID, attr.ProductID))
+                    if not rule:
+                        continue
+                    offset, mask, unit = rule
+                    ov = OVERLAPPED()
+                    ov.hEvent = k32.CreateEventW(None, True, False, None)
+                    if not ov.hEvent:
+                        continue
+                    try:
+                        data = (C.c_ubyte * 96)()
+                        read = W.DWORD(0)
+                        ok = k32.ReadFile(dh, data, 96, C.byref(read), C.byref(ov))
+                        err = C.get_last_error()
+                        if not ok and err not in (ERROR_IO_PENDING, 0):
+                            continue
+                        got = W.DWORD(0)
+                        if ok or k32.WaitForSingleObject(ov.hEvent, 120) == 0:
+                            if not k32.GetOverlappedResult(dh, C.byref(ov), C.byref(got), True):
+                                continue
+                            n = got.value
+                            if n <= offset or data[0] not in (0x01, 0x31):
+                                continue
+                            level = data[offset] & mask
+                            pct = int(level * unit)
+                            if 0 <= pct <= 100:
+                                # 用设备路径末尾的实例 ID 反查 ContainerId
+                                cid = _hid_path_container(path)
+                                if cid:
+                                    out[cid] = pct
+                    finally:
+                        if ov.hEvent:
+                            k32.CloseHandle(ov.hEvent)
+                finally:
+                    k32.CloseHandle(dh)
+        finally:
+            sa.SetupDiDestroyDeviceInfoList(h)
+        _hid_cache.update(at=now, levels=out)
+        return out
+    except Exception:
+        _hid_cache.update(at=now, levels={})
+        return {}
+
+
+def _hid_path_container(path: str) -> str | None:
+    """由 HID 接口路径反查设备实例的 ContainerId（用于并回同一台设备）。"""
+    try:
+        sa = _setupapi()
+        guid = HID_INTERFACE_GUID
+        h = sa.SetupDiGetClassDevsW(
+            C.byref(guid), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        if not h or h == INVALID_HANDLE_VALUE:
+            return None
+        try:
+            index = 0
+            while True:
+                iface = SP_DEVICE_INTERFACE_DATA()
+                iface.cbSize = C.sizeof(SP_DEVICE_INTERFACE_DATA)
+                if not sa.SetupDiEnumDeviceInterfaces(
+                        h, None, C.byref(guid), index, C.byref(iface)):
+                    break
+                index += 1
+                need = W.DWORD(0)
+                sa.SetupDiGetDeviceInterfaceDetailW(
+                    h, C.byref(iface), None, 0, C.byref(need), None)
+                if not need.value:
+                    continue
+                buf = C.create_string_buffer(need.value)
+                C.cast(buf, C.POINTER(W.DWORD))[0] = 8 if C.sizeof(C.c_void_p) == 8 else 6
+                dev = SP_DEVINFO_DATA()
+                dev.cbSize = C.sizeof(SP_DEVINFO_DATA)
+                if not sa.SetupDiGetDeviceInterfaceDetailW(
+                        h, C.byref(iface), buf, need.value, C.byref(need), C.byref(dev)):
+                    continue
+                p = bytes(buf.raw)[4:].decode("utf-16-le", "replace").split("\x00")[0]
+                if p.lower() != path.lower():
+                    continue
+                cid_raw, cid_size = _dev_prop(sa, h, dev, CONTAINER_ID_KEY, GUID())
+                if cid_raw and cid_size == 16:
+                    return _guid_str(cid_raw)
+                return None
+        finally:
+            sa.SetupDiDestroyDeviceInfoList(h)
+    except Exception:
+        return None
 
 
 def _clean_name(name: str, enabled: bool) -> str:
@@ -490,6 +713,7 @@ def connection_signature() -> tuple:
     if not handle or handle == INVALID_HANDLE_VALUE:
         return ()
 
+    hid_levels = read_hid_gamepad_batteries()
     container_conn: dict[str, bool] = {}
     devices: dict[str, dict] = {}
     try:
@@ -519,18 +743,22 @@ def connection_signature() -> tuple:
 
             if not iid.upper().startswith(("BTHENUM\\", "BTHLE\\")):
                 continue
+            friendly = _reg_string(sa, handle, dev, SPDRP_FRIENDLYNAME)
+            name = _clean_name(friendly or iid.split("\\")[-1], True)
             raw = (C.c_uint32 * 2)()
             pt, sz = W.DWORD(0), W.DWORD(0)
-            if not sa.SetupDiGetDevicePropertyW(
+            level = None
+            if sa.SetupDiGetDevicePropertyW(
                     handle, C.byref(dev), C.byref(BATTERY_KEY),
                     C.byref(pt), raw, C.sizeof(raw), C.byref(sz), 0):
+                v = int(raw[0])
+                if 0 <= v <= 100:
+                    level = v
+            # 同 read_batteries：HID 电量只赋给有 FriendlyName 的主节点
+            if level is None and friendly and cid and cid in hid_levels:
+                level = hid_levels[cid]
+            if level is None:
                 continue
-            level = int(raw[0])
-            if not 0 <= level <= 100:
-                continue
-            name = _clean_name(
-                _reg_string(sa, handle, dev, SPDRP_FRIENDLYNAME)
-                or iid.split("\\")[-1], True)
             d = devices.setdefault(name, {"level": level, "cids": set()})
             d["level"] = min(d["level"], level)
             if cid:
@@ -552,6 +780,7 @@ def read_batteries(cfg: dict) -> list[dict]:
     if not handle or handle == INVALID_HANDLE_VALUE:
         raise OSError(C.get_last_error(), "SetupDiGetClassDevsW 失败")
 
+    hid_levels = read_hid_gamepad_batteries()
     found: dict[str, dict] = {}
     meta: dict[str, dict] = {}
     container_classes: dict[str, set] = {}
@@ -595,15 +824,14 @@ def read_batteries(cfg: dict) -> list[dict]:
             raw = (C.c_uint32 * 2)()
             prop_type = W.DWORD(0)
             prop_size = W.DWORD(0)
-            if not sa.SetupDiGetDevicePropertyW(
+            level = None
+            if sa.SetupDiGetDevicePropertyW(
                     handle, C.byref(dev), C.byref(BATTERY_KEY),
                     C.byref(prop_type), raw, C.sizeof(raw),
                     C.byref(prop_size), 0):
-                continue
-            level = int(raw[0])
-            if not 0 <= level <= 100:
-                continue
-
+                v = int(raw[0])
+                if 0 <= v <= 100:
+                    level = v
             # 最后连接时间（FILETIME，100ns since 1601-01-01 UTC）
             last_connected = None
             ft = (C.c_uint64 * 1)()
@@ -617,11 +845,18 @@ def read_batteries(cfg: dict) -> list[dict]:
                 except (OverflowError, OSError, ValueError):
                     pass
 
+            friendly = _reg_string(sa, handle, dev, SPDRP_FRIENDLYNAME)
             name = _clean_name(
-                _reg_string(sa, handle, dev, SPDRP_FRIENDLYNAME)
-                or iid.split("\\")[-1],
+                friendly or iid.split("\\")[-1],
                 bool(cfg.get("clean_names", True)),
             )
+            # 手柄等无标准电量属性的设备：同容器 HID 报告补上。
+            # 只认有 FriendlyName 的主节点——同容器还有无名称的
+            # BTHENUM\{00001124...} HIDClass 子节点，不能让它们变成独立设备。
+            if level is None and friendly and cid and cid in hid_levels:
+                level = hid_levels[cid]
+            if level is None:
+                continue
             cod_raw, _ = _dev_prop(sa, handle, dev, CLASS_OF_DEVICE_KEY,
                                    C.c_uint32())
 
