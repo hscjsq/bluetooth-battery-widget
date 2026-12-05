@@ -757,8 +757,11 @@ def render_tip(dev: dict, cfg: dict | None = None) -> Image.Image:
         status = reason
     else:
         status = "未连接 · " + reason
+    # 最后连接时间只说明"缓存电量旧不旧"，对在线的实时电量毫无意义。
+    # 在线设备显示"169天前"只会让人误以为电量是旧的 —— 只在离线时展示。
     lines = [
-        status + ((" · %d 天前" % age) if isinstance(age, int) and age > 0 else ""),
+        status + ((" · 缓存 %d 天前" % age)
+                  if offline and isinstance(age, int) and age > 0 else ""),
         "左键拖动排序 · 可调节显示顺序",
     ]
     max_line = max(probe.textbbox((0, 0), t, font=f_line)[2] for t in lines)
@@ -2064,7 +2067,7 @@ class Widget:
                 f = MF_STRING | (MF_CHECKED if dev["name"] not in hidden else 0)
                 label = truncate(dev["name"], 22) + "  " + level_text(dev["level"])
                 age = connection_age(dev)
-                if age is not None and age >= stale_days:
+                if dev.get("offline") and age is not None and age >= stale_days:
                     label += "  (缓存 %d 天)" % age
                 user32.AppendMenuW(dev_sub, f, 100 + i, label)
             user32.AppendMenuW(setting, MF_POPUP | MF_STRING,

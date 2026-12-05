@@ -845,6 +845,23 @@ def _channel_base(name: str) -> str:
     return re.sub(r"\s*bt\d+\s*$", "", name.lower()).strip()
 
 
+def _pick_level(nodes: list[dict], container_conn: dict[str, bool]) -> int | None:
+    """同名多节点选当前电量：在线节点优先，全离线才取最低缓存值。
+
+    一台设备可能有多个蓝牙地址（典型如 OMR251 BT1/BT2 同名不同 MAC），
+    每个节点各自缓存一份电量。旧版无脑 min()，会把一个月前的离线旧值
+    当成当前电量，Windows 设置里显示 95%、组件却显示 61%。
+    """
+    online = [n["level"] for n in nodes
+              if n["level"] is not None
+              and n["cid"] and container_conn.get(n["cid"]) is True]
+    if online:
+        # 左右耳都在线时仍取较低的一边，保持原来的保守策略
+        return min(online)
+    levels = [n["level"] for n in nodes if n["level"] is not None]
+    return min(levels) if levels else None
+
+
 def connection_signature() -> tuple:
     """轻量连接快照，用于高频探测设备上下线（可每秒跑）。
 
@@ -910,10 +927,8 @@ def connection_signature() -> tuple:
                 sa, handle, dev, CLASS_OF_DEVICE_KEY, C.c_uint32())
             cod = int(cod_raw.value) if cod_raw else 0
             d = devices.setdefault(
-                name, {"level": level, "cids": set(), "cod": 0})
-            if level is not None:
-                d["level"] = (min(d["level"], level)
-                              if d["level"] is not None else level)
+                name, {"level": level, "cids": set(), "cod": 0, "_nodes": []})
+            d["_nodes"].append({"cid": cid, "level": level})
             if cod:
                 d["cod"] = cod
             if cid:
@@ -923,6 +938,9 @@ def connection_signature() -> tuple:
 
     rows = []
     for name, d in devices.items():
+        # 同名节点里优先看在线的那个：旧版直接取 min，离线旧缓存会把在线
+        # 节点的电量变化掩盖掉，导致签名不感知、组件不刷新。
+        d["level"] = _pick_level(d.pop("_nodes"), container_conn)
         vals = [container_conn[c] for c in d["cids"] if c in container_conn]
         rows.append((name, d["level"] if d["level"] is not None else -1,
                      True if any(vals) else False, d["cod"]))
@@ -1031,21 +1049,22 @@ def read_batteries(cfg: dict) -> list[dict]:
                     m["usages"].add(hid_usage[cid])
             if cod_raw and cod_raw.value:
                 m["cod"] = int(cod_raw.value)
-            # 同名多个部件（左右耳等）取较低电量；没有电量属性的设备保留
-            # level=None，让「已连接但不上报电量」的设备也能按类型显示。
+            # 同名节点各自保留电量，遍历结束后按在线状态挑当前值：
+            # 在线节点优先（左右耳都在线时取较低的一边），全离线才取缓存。
             if name not in found:
                 found[name] = {"name": name, "level": level,
-                               "last_connected": last_connected}
-            else:
-                cur = found[name]
-                if level is not None:
-                    cur["level"] = (min(cur["level"], level)
-                                    if cur["level"] is not None else level)
-                if last_connected and (cur["last_connected"] is None
-                                       or last_connected > cur["last_connected"]):
-                    cur["last_connected"] = last_connected
+                               "last_connected": last_connected,
+                               "_nodes": []}
+            cur = found[name]
+            cur["_nodes"].append({"cid": cid, "level": level})
+            if last_connected and (cur["last_connected"] is None
+                                   or last_connected > cur["last_connected"]):
+                cur["last_connected"] = last_connected
     finally:
         sa.SetupDiDestroyDeviceInfoList(handle)
+
+    for name, d in found.items():
+        d["level"] = _pick_level(d.pop("_nodes"), container_conn)
 
     for name, d in found.items():
         classes = set()
