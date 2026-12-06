@@ -1408,6 +1408,7 @@ class Widget:
         self.tray_hwnd = None
         self.child_mode = False
         self._rebuilding = False
+        self._attach_fails = 0        # 连续挂任务栏失败的次数，超限后不再重试
         self.wm_taskbar_created = 0
         self.hcursor = user32.LoadCursorW(None, C.c_void_p(IDC_ARROW))
         self.hhand = user32.LoadCursorW(None, C.c_void_p(IDC_HAND))
@@ -1481,6 +1482,10 @@ class Widget:
                     x, y = cp
         self.child_mode = use_child
         self.tray_hwnd = parent
+        if self.is_child_mode() and not use_child:
+            self._attach_fails += 1
+        else:
+            self._attach_fails = 0
 
         ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE
         if not use_child:
@@ -1553,17 +1558,32 @@ class Widget:
             user32.SetTimer(self.hwnd, 2, 3000, None)
 
     def reconcile(self):
-        """每秒自检：Shell_TrayWnd 句柄变化或子窗口被销毁就立刻重建。"""
-        if not self.child_mode or not self.hwnd or self._rebuilding:
+        """每秒自检：Shell_TrayWnd 句柄变化或子窗口被销毁就立刻重建。
+
+        开机自启时 Explorer 可能还没建好任务栏，create_window() 会退回浮窗模式。
+        那种情况下必须持续重试挂回任务栏，否则组件会一直停在浮窗状态
+        （看起来就像"没自启"）。
+        """
+        if not self.hwnd or self._rebuilding:
             return
         host = find_taskbar_host()
-        if not host:                 # Explorer 正在重启，等下一拍
+        if not host:                 # Explorer 正在重启 / 还没起来，等下一拍
             return
         tray = host[0]
-        if (tray != self.tray_hwnd
-                or not user32.IsWindow(self.hwnd)
-                or user32.GetParent(self.hwnd) != tray):
-            self.rebuild()
+        if self.child_mode:
+            if (tray != self.tray_hwnd
+                    or not user32.IsWindow(self.hwnd)
+                    or user32.GetParent(self.hwnd) != tray):
+                self.rebuild()
+            return
+        # 配置要子窗口，但当前是浮窗回退：任务栏已就绪就补挂回去
+        if self.is_child_mode():
+            if self._attach_fails >= 8:
+                return          # 环境不支持跨进程分层子窗口，认了，别再闪
+            cp = child_position(self.width, self.height, host[0], host[1],
+                                host[2], self.cfg, gap_override=self._gap())
+            if cp:
+                self.rebuild()
 
     # -- 位置 ---------------------------------------------------------------
     def default_pos(self, w: int, h: int):
