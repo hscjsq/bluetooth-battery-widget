@@ -775,12 +775,14 @@ def _kind_from_name(name: str):
 def _kind_from_cod(cod: int) -> str | None:
     """把蓝牙 ClassOfDevice 翻成设备类型（与设置里的分类一致）。
 
-    Audio/Video 的 Minor Device Class 按蓝牙 CoD 标准（6 位字段，bit2..7）
-    取值：0x04=Headset 0x08=Hands-free 0x10=Microphone 0x14=Loudspeaker
-    0x18=Headphones 0x1c=Portable Audio 0x20=Car audio 0x28=HiFi …
-    不能用位掩码粗略匹配：Loudspeaker(0x14) 含 0x10 位，旧版 `minor & 0x08`
-    虽能避开它，但 0x14 也从未被识别成 speaker；同时 Headphones(0x18)
-    含 0x08 位会被旧逻辑误判为 speaker。这里改为按标准值精确匹配。
+    Audio/Video(Major 0x04) 的 Minor Device Class 是 6 位字段（bit2..7），
+    按 Bluetooth Assigned Numbers 精确匹配，不能用位掩码：
+      0x01 Wearable Headset   0x02 Hands-free          0x04 Microphone
+      0x06 Loudspeaker        0x08 Headphones          0x0A Portable Audio
+      0x0C Car audio          0x10 HiFi Audio          0x1A Video Display+Loudspeaker
+    旧版用 `minor & 0x08` 之类的掩码：Loudspeaker(0x06) 和 Headphones(0x08)
+    的位互相重叠，音响和耳机会互相误判。认不出的 minor 一律返回 None，
+    交给后面的设备名 / PnP 判据，别硬套一个类型。
     """
     if not cod:
         return None
@@ -789,15 +791,11 @@ def _kind_from_cod(cod: int) -> str | None:
         sub = (minor >> 4) & 0x03           # 1=键盘 2=鼠标 3=键鼠一体
         return {1: "keyboard", 2: "mouse", 3: "mouse"}.get(sub)
     if major == 0x04:                        # Audio/Video
-        if minor in (0x01, 0x02):            # Wearable / Hands-free
-            return "headset"
-        if minor in (0x14, 0x3c):            # Loudspeaker / Video Display+Loudspeaker
-            return "speaker"
-        if minor in (0x20, 0x28, 0x04, 0x08):  # Car/HiFi audio, Headset, Hands-free
-            return "headset" if minor in (0x04, 0x08) else None
-        if minor in (0x18, 0x1c):            # Headphones / Portable Audio
-            return "headset"
-        return None                           # 其余音视频设备交给后续判据
+        if minor in (0x06, 0x0C, 0x10, 0x1A):
+            return "speaker"                 # Loudspeaker / Car / HiFi / 带音响的显示设备
+        if minor in (0x01, 0x02, 0x04, 0x08, 0x0A):
+            return "headset"                 # Wearable Headset / Hands-free / Mic / Headphones / Portable
+        return None                          # 其余音视频设备（VCR、摄像头等）不硬套
     if major == 0x08:                        # Toy：游戏手柄
         return "gamepad"
     if major == 0x07:                        # Wearable
@@ -823,8 +821,8 @@ def infer_device_kind(name: str, classes: set, cod, cfg: dict,
 
     设备名含明确型号词（SRS-/JBL/SoundLink/TWS/Buds/手柄 等）时比 PnP 类更
     精确：PnP 的 MEDIA/AudioEndpoint 无法区分音响与耳机，会把 Loudspeaker
-    也判成 headset。所以把「设备名」提到 PnP 类之前；PnP 的键鼠类仍保留在
-    CoD 之后（CoD 对键鼠最可靠），音频类只作为最后的兜底。
+    也判成 headset。所以设备名排在 PnP 音频类之前；PnP 的键鼠类仍保留在
+    CoD 之后（CoD 对键鼠最可靠）。
     """
     overrides = cfg.get("device_icons")
     if isinstance(overrides, dict) and overrides.get(name) in VALID_KINDS:
@@ -841,7 +839,7 @@ def infer_device_kind(name: str, classes: set, cod, cfg: dict,
         if k:
             return k
 
-    # 明确型号词优先于模糊的 PnP 音频类
+    # 明确型号词优先于模糊的 PnP 音频类（MEDIA/AudioEndpoint 分不出音响和耳机）
     k = _kind_from_name(name)
     if k:
         return k
